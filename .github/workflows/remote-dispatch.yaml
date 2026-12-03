@@ -194,7 +194,7 @@ jobs:
                      -k $env:CHOCOLATEY_API_KEY
 
 ##############################################################################
-# 4) CREATE PR — commit generated files, push branch, open PR
+# 4) CREATE PR — create a signed commit and open PR
 ##############################################################################
   create-pr:
     needs: [resolve-inputs, package]
@@ -223,9 +223,6 @@ jobs:
           name: package-update
           path: ${{ env.PKG_DIR }}
 
-      - name: Setup Git Identity
-        uses: gardener/cc-utils/.github/actions/setup-git-identity@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
-
       - name: Get GitHub Token
         uses: gardener/cc-utils/.github/actions/github-auth@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
         id: token
@@ -235,41 +232,54 @@ jobs:
           permissions: |
             pull-requests: write
 
-      - name: Create / update pull request
+      - name: Prepare update branch
+        id: branch
         shell: bash
         env:
-          GIT_PUSH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="ci-update-${COMPONENT}-${FULL_TAG}"
+          ref="refs/heads/$branch"
+          api="repos/$GITHUB_REPOSITORY/git"
+
+          read -r -a extra_paths <<< "$EXTRA_PATHS"
+          paths=("${PKG_DIR}/${PKG_NAME}.${NUM_VERSION}.nupkg" "$NUSPEC" "${extra_paths[@]}")
+          git add -- "${paths[@]}"
+          if git diff --cached --quiet -- "${paths[@]}"; then
+            echo "::error::The $COMPONENT package has no changes for $FULL_TAG."
+            exit 1
+          fi
+
+          exists="$(gh api "$api/matching-refs/heads/$branch" |
+            jq --arg ref "$ref" 'any(.[]; .ref == $ref)')"
+          if [[ "$exists" == false ]]; then
+            gh api "$api/refs" -f ref="$ref" -f sha="$(git rev-parse HEAD)" --silent
+          fi
+
+          {
+            echo "name=$branch"
+            echo 'paths<<EOF'
+            printf '%s\n' "${paths[@]}"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create signed package commit
+        uses: gardener/cc-utils/.github/actions/signed-commit@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
+        with:
+          token: ${{ github.token }}
+          branch: ${{ steps.branch.outputs.name }}
+          message: update ${{ env.COMPONENT }} to ${{ env.FULL_TAG }}
+          paths: ${{ steps.branch.outputs.paths }}
+
+      - name: Create pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BRANCH: ${{ steps.branch.outputs.name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          BASIC_AUTH="$(printf 'x-access-token:%s' "$GIT_PUSH_TOKEN" | base64 | tr -d '\n')"
-          AUTH_HEADER="AUTHORIZATION: basic $BASIC_AUTH"
-
-          echo "::add-mask::$GIT_PUSH_TOKEN"
-          echo "::add-mask::$BASIC_AUTH"
-          echo "::add-mask::$AUTH_HEADER"
-
-          git_with_auth() {
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
-            git "$@"
-          }
-
-          branch="ci-update-${COMPONENT}-${FULL_TAG}"
-          git switch -c "$branch"
-
-          git add "${PKG_DIR}/${PKG_NAME}.${NUM_VERSION}.nupkg"
-          git add "$NUSPEC"
-          for p in $EXTRA_PATHS; do
-            git add "$p"
-          done
-
-          git commit -m "update $COMPONENT to $FULL_TAG" || echo "nothing new"
-          git_with_auth push --force-with-lease -u origin "$branch"
-
-          gh pr create \
-            --head "$branch" \
+          gh pr create --repo "$GITHUB_REPOSITORY" \
+            --head "$BRANCH" \
             --base "$DEFAULT_BRANCH" \
             --title "update $COMPONENT to $FULL_TAG" \
             --body "$(printf 'Updates Chocolatey package for **%s** (%s).\n\n/area ops-productivity\n/kind enhancement' "$COMPONENT" "$FULL_TAG")"
